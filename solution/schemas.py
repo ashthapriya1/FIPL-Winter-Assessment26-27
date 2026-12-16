@@ -1,6 +1,7 @@
 """Validate records against the JSON Schemas supplied with the assignment."""
 
 import json
+import re
 from functools import cache
 
 from jsonschema import Draft202012Validator
@@ -21,6 +22,12 @@ def _validator(name: str) -> Draft202012Validator:
 def validate_ticket_input(record: object) -> None:
     """Raise jsonschema.ValidationError if an incoming ticket is invalid."""
     _validator("ticket_input").validate(record)
+
+
+def is_ticket_id(value: object) -> bool:
+    """Check the incoming ticket ID format without accepting trailing text."""
+    pattern = _validator("ticket_input").schema["properties"]["ticket_id"]["pattern"]
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
 
 
 def validate_prediction(record: object) -> None:

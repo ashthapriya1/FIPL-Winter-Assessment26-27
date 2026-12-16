@@ -11,8 +11,6 @@ from .confidence import solution_confidence
 from .grounding import GroundedEvidence, grounding_trace, reject, verify_evidence
 from .llm_service import TICKET_BUDGET_SECONDS, GeminiService, ModelFailure
 from .prompts import (
-    MISSING_INFORMATION,
-    PUBLIC_ACTIONS,
     SYSTEM_INSTRUCTIONS,
     analysis_schema,
     build_prompt,
@@ -20,13 +18,15 @@ from .prompts import (
     supported_actions,
     ticket_text,
 )
+from .public_content import (
+    DIRECT_SUMMARY, MISSING_INFORMATION, PUBLIC_ACTIONS, TECHNICAL_SUMMARY, clarification_template,
+)
 from .retriever import Evidence, HybridRetriever
 from .schemas import validate_prediction
 from .telemetry import NO_API_CALL, Usage, make_telemetry
 
 LOGGER = logging.getLogger(__name__)
 
-TECHNICAL_SUMMARY = "This issue has been escalated to the technical team."
 FALLBACK_REASON = "The assistant could not complete this assessment. A support person should review the ticket."
 SPECIFIC_ACTION_CUES = {
     "contact_finance_controller": "finance controller",
@@ -43,7 +43,7 @@ def _manual_prediction(ticket_id: str) -> dict:
         "clarity": {
             "is_clear": False,
             "missing_information": [],
-            "suggested_rewrite": "In [ERP screen or workflow], I expected [result]. Instead, [what happened].",
+            "suggested_rewrite": clarification_template([]),
         },
         "classification": {"module": "other"},
         "requires_technical_team": False,
@@ -139,11 +139,7 @@ def _apply_analysis(ticket_id: str, analysis: dict, sources: list[Evidence], tra
         result["debug"]["optional_information"] = [
             MISSING_INFORMATION[key] for key in optional if key not in missing
         ]
-    if not clear:
-        placeholders = ", ".join(f"[{detail}]" for detail in details)
-        result["clarity"]["suggested_rewrite"] += f" Details to add: {placeholders}."
-    else:
-        result["clarity"]["suggested_rewrite"] = None
+    result["clarity"]["suggested_rewrite"] = None if clear else clarification_template(details)
     result["clarity"].update(is_clear=clear, missing_information=details)
     result["classification"]["module"] = analysis["module"]
     result["requires_technical_team"] = needs_developer
@@ -170,7 +166,7 @@ def _apply_analysis(ticket_id: str, analysis: dict, sources: list[Evidence], tra
         if steps:
             result["visibility"] = "direct"
             result["solution"] = {
-                "summary": "The available support history suggests these checks.",
+                "summary": DIRECT_SUMMARY,
                 "steps": steps,
                 "audience": "client",
             }

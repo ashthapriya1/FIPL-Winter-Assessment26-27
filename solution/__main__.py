@@ -2,11 +2,12 @@
 
 import argparse
 import asyncio
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from .config import RETRIEVAL_INDEX_PATH
+from .config import RETRIEVAL_INDEX_PATH, VIEWER_ROLES
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -31,7 +32,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     view.add_argument("--predictions", type=Path, required=True, help="Prediction JSONL")
     view.add_argument("--ticket-id", required=True, help="Ticket to show")
     view.add_argument(
-        "--role", required=True, choices=("client", "support", "functional", "developer")
+        "--role", required=True, choices=VIEWER_ROLES
     )
     view.add_argument("--user", help="Developer viewing the ticket")
     view.add_argument("--assigned-to", help="Developer assigned to the ticket")
@@ -71,7 +72,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"predict: {error}", file=sys.stderr)
             return 1
 
-    print(f"{args.command}: not implemented in Milestone 3.", file=sys.stderr)
+    if args.command == "view":
+        from .access_control import ViewError, build_ticket_view, load_prediction
+
+        try:
+            prediction = load_prediction(args.predictions, args.ticket_id)
+            view = build_ticket_view(prediction, role=args.role, user=args.user, assigned_to=args.assigned_to)
+        except ViewError as error:
+            print(f"view: {error}", file=sys.stderr)
+            return 1
+        print(json.dumps(view, ensure_ascii=True))
+        return 0
+
+    print(f"{args.command}: not implemented in Milestone 4.", file=sys.stderr)
     return 1
 
 

@@ -9,3 +9,4 @@ MODULE_NOTES_DIR = DATA_DIR / "modules"
 HISTORICAL_TICKETS_PATH = DATA_DIR / "tickets" / "past_tickets.json"
 PRACTICE_TICKETS_PATH = DATA_DIR / "tickets" / "practice_tickets.json"
 RETRIEVAL_INDEX_PATH = PROJECT_ROOT / "index" / "retrieval.npz"
+VIEWER_ROLES = ("client", "support", "functional", "developer")
