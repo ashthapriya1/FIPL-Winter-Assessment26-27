@@ -3,6 +3,7 @@
 import json
 import logging
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -14,7 +15,9 @@ from .retriever import HybridRetriever
 LOGGER = logging.getLogger(__name__)
 
 
-def _build_pipeline() -> PredictionPipeline:
+def _build_pipeline(
+    *, retriever_factory: Callable[[], HybridRetriever] = HybridRetriever,
+) -> PredictionPipeline:
     try:
         settings = GeminiSettings.from_environment()
     except ValueError as error:
@@ -26,7 +29,7 @@ def _build_pipeline() -> PredictionPipeline:
         LOGGER.warning("MODEL_API_KEY is missing. Tickets will go to manual review.")
         return PredictionPipeline(None, model)
     try:
-        retriever = HybridRetriever()
+        retriever = retriever_factory()
     except Exception as error:
         LOGGER.warning("Could not open retrieval index (%s). Tickets will go to manual review.", type(error).__name__)
         return PredictionPipeline(None, model, initial_failure="retrieval_failure")
