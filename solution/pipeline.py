@@ -23,7 +23,7 @@ from .public_content import (
 )
 from .retriever import Evidence, HybridRetriever
 from .schemas import validate_prediction
-from .telemetry import NO_API_CALL, Usage, make_telemetry
+from .telemetry import NO_API_CALL, UNREPORTED_USAGE, Usage, make_telemetry
 
 LOGGER = logging.getLogger(__name__)
 
@@ -241,6 +241,10 @@ class PredictionPipeline:
             result = fallback
         result["telemetry"]["latency_ms"] = round((perf_counter() - started) * 1000, 3)
         return result
+
+    def failure_prediction(self, ticket_id: str, started: float, status: str) -> dict:
+        """Recover from an unexpected batch error when usage cannot be observed."""
+        return self._finish(_manual_prediction(ticket_id), started, UNREPORTED_USAGE, status)
 
     async def predict(self, ticket: dict) -> dict:
         """Analyze one input that has already passed the incoming ticket schema."""

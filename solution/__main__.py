@@ -84,8 +84,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(view, ensure_ascii=True))
         return 0
 
-    print(f"{args.command}: not implemented in Milestone 4.", file=sys.stderr)
-    return 1
+    from .data_loader import DataLoadError
+    from .evaluation import EvaluationError, evaluate
+
+    try:
+        return asyncio.run(evaluate(args.gold, args.out))
+    except (DataLoadError, EvaluationError, OSError) as error:
+        print(f"evaluate: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

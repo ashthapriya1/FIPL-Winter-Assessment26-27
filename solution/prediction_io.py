@@ -33,6 +33,13 @@ def _build_pipeline() -> PredictionPipeline:
     return PredictionPipeline(retriever, model)
 
 
+async def close_pipeline(pipeline: PredictionPipeline) -> None:
+    try:
+        await pipeline.model.aclose()
+    except (OSError, RuntimeError) as error:
+        LOGGER.warning("Could not close Gemini client (%s)", type(error).__name__)
+
+
 async def predict_jsonl(input_path: Path, output_path: Path) -> int:
     """Write valid tickets in order and report any rejected input lines."""
     if input_path.resolve() == output_path.resolve():
@@ -68,9 +75,6 @@ async def predict_jsonl(input_path: Path, output_path: Path) -> int:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
         if pipeline is not None:
-            try:
-                await pipeline.model.aclose()
-            except (OSError, RuntimeError) as error:
-                LOGGER.warning("Could not close Gemini client (%s)", type(error).__name__)
+            await close_pipeline(pipeline)
     print(f"Wrote {written} predictions ({manual} manual, {invalid} invalid input lines) to {output_path}")
     return 1 if invalid else 0
