@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import pytest
 
 from solution import __main__ as cli
-from solution import llm_service, prediction_io
-from solution.llm_service import DEFAULT_MODEL, GeminiService, GeminiSettings
+from solution import gemini_diagnostic, llm_service, prediction_io
+from solution.llm_service import DEFAULT_MODEL, GeminiService, GeminiSettings, ModelFailure
 from solution.pipeline import PredictionPipeline
 from solution.prompts import gemini_analysis_schema
 from solution.retriever import Evidence
@@ -36,7 +36,7 @@ def mock_sdk(monkeypatch):
 
     def make_pipeline(
         status, rpc_status, *, error_info=None, message="", retry_after=None, transport_error=None,
-        finish_reason=None,
+        finish_reason=None, include_ticket_text=True,
     ):
         requests = []
 
@@ -58,7 +58,7 @@ def mock_sdk(monkeypatch):
             headers = {"Retry-After": retry_after} if retry_after is not None else {}
             return httpx.Response(status, headers=headers, json={"error": {
                 "code": status, "status": rpc_status,
-                "message": f"{message} {SECRET} {KEY} Authorization: {AUTHORIZATION}",
+                "message": f"{message} {SECRET if include_ticket_text else ''} {KEY} Authorization: {AUTHORIZATION}",
                 "details": details,
             }})
 
@@ -145,12 +145,68 @@ def test_installed_sdk_wire_configuration_and_retry_after_budget(mock_sdk, caplo
     assert wire["responseJsonSchema"]["type"] == "object"
     assert wire["responseJsonSchema"]["additionalProperties"] is False
     assert wire["responseJsonSchema"] == gemini_analysis_schema()
+    actions = wire["responseJsonSchema"]["properties"]["evidence"]["items"]["properties"]["public_actions"]
+    assert actions == {"type": ["array", "null"], "maxItems": 3, "items": {"type": "string"}}
     assert wire["maxOutputTokens"] == 1536
     assert "responseSchema" not in wire
     assert "temperature" not in wire
     assert request.url.path.endswith(f"/v1beta/models/{DEFAULT_MODEL}:generateContent")
     assert request.extensions["timeout"]["read"] == 12.0
+    assert request.headers["X-Server-Timeout"] == "12"
     assert "retry=no" in caplog.text
+
+
+@pytest.mark.parametrize(("remaining", "expected", "header"), [
+    (10.0001, 10.0, "10"), (10.3479, 10.347, "11"), (9.9999, None, None),
+])
+def test_installed_sdk_honors_effective_timeout_floor(mock_sdk, monkeypatch, remaining, expected, header):
+    assistant, requests = mock_sdk(400, "INVALID_ARGUMENT")
+    monkeypatch.setattr(llm_service, "perf_counter", lambda: 0.0)
+
+    async def run():
+        try:
+            await assistant.model.analyze("synthetic", "synthetic", gemini_analysis_schema(), deadline=remaining)
+        finally:
+            await assistant.model.aclose()
+
+    with pytest.raises(ModelFailure) as failure:
+        asyncio.run(run())
+    if expected is None:
+        assert requests == []
+        assert failure.value.reason == "api_timeout"
+        assert failure.value.usage.input_tokens == 0
+    else:
+        assert len(requests) == 1
+        assert failure.value.reason == "api_invalid_request"
+        assert requests[0].extensions["timeout"]["read"] == expected
+        assert requests[0].headers["X-Server-Timeout"] == header
+
+
+def test_single_request_probe_uses_production_wire_and_sanitizes_provider_error(mock_sdk, capsys):
+    assistant, requests = mock_sdk(
+        400, "INVALID_ARGUMENT", message="Response schema exceeds the decoder state limit.",
+        include_ticket_text=False,
+    )
+    production = asyncio.run(_predict_and_close(assistant))
+    assert production["debug"]["status"] == "api_invalid_request"
+    assert asyncio.run(gemini_diagnostic.run_single_request(assistant.model.settings)) == 1
+    # One request each, even when the provider rejects both.
+    assert len(requests) == 2
+    first, probe = requests
+    assert first.url.path == probe.url.path
+    assert first.headers["X-Server-Timeout"] == probe.headers["X-Server-Timeout"] == "12"
+    first_body, probe_body = json.loads(first.content), json.loads(probe.content)
+    assert first_body["generationConfig"] == probe_body["generationConfig"]
+    assert first_body["systemInstruction"] == probe_body["systemInstruction"]
+    assert SECRET not in probe.content.decode()
+    captured = capsys.readouterr()
+    config = json.loads(captured.out)
+    assert config["model"] == DEFAULT_MODEL
+    assert config["sdk_timeout_ms"] == 12000
+    assert config["sdk_attempts"] == 1
+    assert "category=api_invalid_request" in captured.err
+    assert "Response schema exceeds the decoder state limit." in captured.err
+    assert all(value not in captured.out + captured.err for value in (KEY, SECRET, AUTHORIZATION))
 
 
 @pytest.mark.parametrize(("exception_type", "reason"), [

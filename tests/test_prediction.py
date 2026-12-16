@@ -9,10 +9,12 @@ from jsonschema import ValidationError
 
 from solution import __main__ as cli
 from solution import llm_service, pipeline, prediction_io, prediction_smoke, retriever
+from solution.access_control import build_ticket_view
 from solution.data_loader import iter_ticket_inputs, load_practice_records
 from solution.llm_service import GeminiService, GeminiSettings, ModelFailure, ProviderFailure
 from solution.pipeline import PredictionPipeline
 from solution.retriever import Evidence
+from solution.prompts import build_prompt, prepare_evidence
 from solution.schemas import validate_prediction
 
 
@@ -588,6 +590,145 @@ def test_smoke_generator_outputs_valid_ticket_inputs(tmp_path, capsys):
     prediction_smoke.main()
     path.write_text(capsys.readouterr().out, encoding="utf-8")
     assert len(list(iter_ticket_inputs(path))) == 4
+
+
+def test_short_clear_ticket_uses_grounded_module_note_without_optional_document(ticket):
+    note = Evidence(
+        "MOD-FINANCE", "module_note", 0.75,
+        "Cash book misses cancelled payments: turn on Show cancelled to review them.",
+        {"module": "finance"},
+    )
+    ticket = {**ticket, "subject": "Cash book hides cancelled payments", "description": "How can I review them?"}
+    answer = analysis(is_clear=False, optional_information=["document", "version"], evidence=[{
+        "id": note.id, "source_type": "module_note", "support_ref": "note_1",
+        "public_actions": ["review_cash_book_filter"],
+    }])
+    result = asyncio.run(build_prediction_pipeline(MockTransport(response(answer)), (note,)).predict(ticket))
+    validate_prediction(result)
+    assert result["visibility"] == "direct"
+    assert result["clarity"]["is_clear"]
+    assert result["debug"]["clarity_status"] == "only_optional_information"
+    assert result["citations"][0]["id"] == note.id
+    assert result["solution"]["steps"] == [
+        "Turn on Show cancelled to review cancelled payments separately from paid amounts."
+    ]
+    assert build_ticket_view(result, role="client")["solution"]["steps"] == result["solution"]["steps"]
+
+
+def test_long_ticket_with_an_actual_blocker_stays_unclear(ticket):
+    ticket = {**ticket, "description": (
+        "The team discussed multiple bills last week, reviewed its meeting schedule, "
+        "and spoke with several departments. Something failed, but we cannot identify the "
+        "action attempted or the result. The team has also prepared a lengthy status update."
+    )}
+    answer = analysis(is_clear=True, missing_information=["workflow", "symptom"],
+                      optional_information=["version"])
+    result = asyncio.run(build_prediction_pipeline(MockTransport(response(answer))).predict(ticket))
+    assert result["visibility"] == "manual"
+    assert not result["clarity"]["is_clear"]
+    assert "affected ERP screen or workflow" in result["clarity"]["suggested_rewrite"]
+    assert result["citations"] == []
+
+
+def test_compact_prompt_prioritizes_relevant_late_passages_and_preserves_identifiers(ticket):
+    note = Evidence(
+        "MOD-FINANCE", "module_note", 0.6,
+        "\n".join([f"Unrelated inventory prose {i}." for i in range(25)] + [
+            "Cash book misses cancelled payments: turn on Show cancelled to review them."
+        ]),
+        {},
+    )
+    historical = Evidence(
+        "T-99501", "ticket", 0.8, "UNNECESSARY_FULL_SOURCE_CANARY",
+        {"subject": "Bill posting", "description": "The filing period is closed.",
+         "solution": "Ask the finance controller to review the posting period.",
+         "resolved_by_role": "functional", "error_codes": ("FIN-AP-217",),
+         "config_keys": ("finance.ap.posting_date",)},
+    )
+    ticket = {**ticket, "subject": "Cash book hides cancelled payments"}
+    payload = build_prompt(ticket, [historical, note])
+    history, module = json.loads(payload)["sources"]
+    assert "UNNECESSARY_FULL_SOURCE_CANARY" not in payload
+    assert history["error_codes"] == ["FIN-AP-217"]
+    assert history["config_keys"] == ["finance.ap.posting_date"]
+    assert history["exact_identifier_match"]
+    assert len(module["passages"]) == 3
+    assert module["passages"][0]["ref"] == "note_26"
+    assert "review_cash_book_filter" in module["passages"][0]["public_actions"]
+    assert "available_public_actions" not in json.loads(payload)
+
+
+def test_grounding_refuses_real_but_unsent_note_passage_and_unsupported_action(ticket):
+    ticket = {**ticket, "subject": "Cash book cancels payments", "description": "Cash book hides cancelled entries."}
+    note = Evidence("MOD-FINANCE", "module_note", 0.8, "\n".join([
+        "Cash book misses cancelled payments: use Show cancelled.",
+        "Cash book shows cancelled payments separately when the filter is enabled.",
+        "Cash book displays payment history.",
+        "Use the wide voucher layout and preview again.",
+    ]), {})
+    assert "note_4" not in prepare_evidence(ticket, [note])[note.id].passages
+    answer = analysis(evidence=[
+        {"id": note.id, "source_type": "module_note", "support_ref": "note_4",
+         "excerpt": "Use the wide voucher layout and preview again.", "public_actions": ["check_layout"]},
+        {"id": note.id, "source_type": "module_note", "support_ref": "note_1",
+         "public_actions": ["check_supplier_message"]},
+    ])
+    result = asyncio.run(build_prediction_pipeline(MockTransport(response(answer)), (note,)).predict(ticket))
+    assert result["visibility"] == "manual"
+    assert result["citations"] == []
+    reasons = {item["reason"] for item in result["debug"]["grounding"]["rejections"]}
+    assert {"unknown_passage_reference", "no_supported_public_action", "no_verified_passage"} <= reasons
+
+
+def test_compact_developer_passage_remains_restricted(ticket):
+    answer = analysis(requires_technical_team=True, evidence=[{
+        "id": TECHNICAL_SOURCE.id, "source_type": "ticket", "support_ref": "step_1",
+        "public_actions": ["review_cash_book_filter"],
+    }])
+    transport = MockTransport(response(answer))
+    result = asyncio.run(build_prediction_pipeline(transport, (TECHNICAL_SOURCE,)).predict(ticket))
+    context = transport.calls[0][0]["sources"][0]
+    assert context["developer_only"]
+    assert all(not passage["public_actions"] for passage in context["passages"])
+    assert result["technical_solution"]["fix_steps"] == [PRIVATE_STEP]
+    assert result["citations"][0]["id"] == TECHNICAL_SOURCE.id
+    assert PRIVATE_STEP not in json.dumps({key: val for key, val in result.items() if key != "technical_solution"})
+
+
+def test_a_late_504_does_not_retry_or_guess_usage(monkeypatch):
+    from solution.gemini_errors import provider_failure
+
+    clock = [0.0]
+    monkeypatch.setattr(llm_service, "perf_counter", lambda: clock[0])
+    timeouts = []
+
+    class LateGatewayTimeout:
+        async def generate(self, prompt, instructions, schema, timeout):
+            timeouts.append(timeout)
+            clock[0] = 11.0
+            raise provider_failure(SimpleNamespace(code=504, status="DEADLINE_EXCEEDED"))
+
+    service = GeminiService(GeminiSettings(api_key="synthetic"), transport=LateGatewayTimeout())
+    with pytest.raises(ModelFailure, match="api_timeout") as failed:
+        asyncio.run(service.analyze("synthetic", "", {}, deadline=14.5))
+    assert timeouts == [12.0]
+    assert failed.value.usage.input_tokens is None
+    assert failed.value.usage.output_tokens is None
+    assert failed.value.usage.incomplete_attempts
+
+
+def test_insufficient_budget_skips_creating_the_sdk_client(monkeypatch):
+    monkeypatch.setattr(llm_service, "perf_counter", lambda: 5.0)
+
+    def forbidden(*args):
+        pytest.fail("SDK must not be initialized when a valid request cannot fit")
+
+    monkeypatch.setattr(llm_service, "_GeminiTransport", forbidden)
+    service = GeminiService(GeminiSettings(api_key="synthetic"))
+    with pytest.raises(ModelFailure, match="api_timeout") as failed:
+        asyncio.run(service.analyze("synthetic", "", {}, deadline=14.5))
+    assert failed.value.usage.input_tokens == 0
+    assert not failed.value.usage.incomplete_attempts
 
 
 def test_synthetic_smoke_batch_uses_real_indexed_evidence(tmp_path, capsys, monkeypatch):

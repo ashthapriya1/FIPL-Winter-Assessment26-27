@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -8,6 +9,7 @@ from jsonschema import ValidationError
 
 from solution import __main__ as cli
 from solution import evaluation
+from solution import evaluation_diagnostics
 from solution.evaluation_metrics import ConfusionMatrix, EvaluationError, GoldLabels, score_evaluation
 from solution.llm_service import GeminiService, GeminiSettings, ProviderFailure
 from solution.pipeline import PredictionPipeline
@@ -342,3 +344,80 @@ def test_real_pipeline_api_fallback_is_scored_and_saved(evaluation_paths, monkey
     assert diagnostic["failure_kind"] == "api"
     assert diagnostic["solvability_correct"]
     assert diagnostic["cost_usd"] is None
+
+
+def test_offline_diagnostics_reads_artifacts_without_publishing_or_running_pipeline(tmp_path, monkeypatch, capsys):
+    gold = write_dataset(
+        tmp_path / "gold.json", record(relevant_source_ids=["MOD-FINANCE", "T-98765"]),
+        record("T-99002", relevant_source_ids=["MOD-SALES"]), record("T-99003"),
+    )
+    run = tmp_path / "run"
+    run.mkdir()
+    saved = run / "predictions.jsonl"
+    rows = [
+        prediction("T-99001", citations=["MOD-FINANCE"], cost=0.003, latency=1_000,
+                   status="needs_clarification"),
+        prediction("T-99002", cost=-1, latency=10_000, status="api_timeout"),
+        prediction("T-99003", cost=0, latency=20_000),
+    ]
+    rows[0]["debug"]["grounding"] = {
+        "retrieved": [{"id": "MOD-FINANCE", "relevance": 0.9}],
+        "rejections": [{"reason": "no_supported_public_action"}, {"reason": "PRIVATE_CANARY"}],
+    }
+    saved.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    before = saved.read_bytes()
+
+    def no_pipeline():
+        pytest.fail("Offline evaluation must not build a prediction pipeline")
+
+    monkeypatch.setattr(evaluation, "_build_pipeline", no_pipeline)
+    monkeypatch.setattr(sys, "argv", ["evaluation_diagnostics", "--run-dir", str(run), "--gold", str(gold)])
+    assert evaluation_diagnostics.main() == 0
+    captured = capsys.readouterr()
+    result = json.loads(captured.out)
+    assert result["preliminary_metrics"]["citation_hit_rate"] == 0.5
+    assert result["preliminary_metrics"]["avg_cost_usd_per_ticket"] is None
+    assert result["retrieval_coverage"] == {
+        "eligible_tickets": 2, "tickets_with_trace": 1, "tickets_without_trace": 1,
+        "hit_tickets": 1, "hit_rate_on_observed": 1.0, "mean_recall_on_observed": 0.5,
+    }
+    assert result["manual_routing_reasons"] == {"api_timeout": 1, "manual_review": 1, "needs_clarification": 1}
+    assert result["grounding_rejections"] == {"no_supported_public_action": 1}
+    assert result["latency"]["p95_latency_ms"] == 20_000
+    assert result["known_cost_subtotal_usd"] == pytest.approx(0.003)
+    assert result["unknown_cost_predictions"] == 1
+    assert "PRIVATE_CANARY" not in captured.out
+    assert saved.read_bytes() == before
+    assert list(run.iterdir()) == [saved]
+
+
+def test_offline_diagnostics_refuses_predictions_from_a_different_dataset(tmp_path):
+    gold = write_dataset(tmp_path / "gold.json", record())
+    (tmp_path / "predictions.jsonl").write_text(json.dumps(prediction("T-99002")), encoding="utf-8")
+    with pytest.raises(EvaluationError, match="do not match"):
+        evaluation_diagnostics.summarize_run(gold, tmp_path)
+
+
+@pytest.mark.parametrize(("status", "attempted"), [("api_invalid_request", 2), ("api_quota_exhausted", 1)])
+def test_unrecoverable_provider_errors_stop_batch_without_publishing_partial_metrics(
+    evaluation_paths, monkeypatch, status, attempted,
+):
+    gold, out, artifacts = evaluation_paths
+    write_dataset(gold, *(record(f"T-{i}") for i in range(99001, 99005)))
+    out.parent.mkdir()
+    out.write_text("previous metrics", encoding="utf-8")
+    pipeline = PredictionPipeline(None, GeminiService(GeminiSettings(api_key="mock")))
+    pipeline.predict = AsyncMock(side_effect=[
+        prediction(f"T-{i}", status=status, cost=-1) for i in range(99001, 99005)
+    ])
+    monkeypatch.setattr(evaluation, "_build_pipeline", lambda: pipeline)
+    assert cli.main(["evaluate", "--gold", str(gold), "--out", str(out)]) == 1
+    assert pipeline.predict.await_count == attempted
+    assert out.read_text(encoding="utf-8") == "previous metrics"
+    run = next(artifacts.iterdir())
+    diagnostics = json.loads((run / "diagnostics.json").read_text())
+    assert diagnostics["status"] == "aborted"
+    assert diagnostics["requested_tickets"] == 4
+    assert diagnostics["processed_tickets"] == attempted
+    assert len((run / "predictions.jsonl").read_text().splitlines()) == attempted
+    assert not (run / "tickets.jsonl").exists()

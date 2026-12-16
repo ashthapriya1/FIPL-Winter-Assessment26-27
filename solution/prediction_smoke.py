@@ -1,11 +1,12 @@
 """Print synthetic input tickets as JSONL for a local prediction smoke test."""
 
 import json
+from collections.abc import Iterator
 
 from .schemas import validate_ticket_input
 
 
-def main() -> None:
+def synthetic_tickets() -> Iterator[dict]:
     examples = [
         (
             "finance", "Supplier bill won't post",
@@ -30,6 +31,11 @@ def main() -> None:
             "module": module,
         }
         validate_ticket_input(ticket)
+        yield ticket
+
+
+def main() -> None:
+    for ticket in synthetic_tickets():
         print(json.dumps(ticket, ensure_ascii=True))
 
 

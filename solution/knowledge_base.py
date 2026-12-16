@@ -51,7 +51,11 @@ def _ticket_source(ticket: dict, path: str | Path) -> Source:
     if "input" in ticket or "gold" in ticket:
         raise DataLoadError(f"{location}: expected a resolved historical ticket")
 
-    metadata = {"module": ticket.get("module")}
+    metadata = {
+        "module": ticket.get("module"),
+        "subject": ticket["subject"],
+        "description": ticket["description"],
+    }
     for field in ("root_cause", "solution", "resolved_by_role"):
         value = ticket.get(field)
         if not isinstance(value, str):

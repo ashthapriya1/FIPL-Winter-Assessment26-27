@@ -6,13 +6,19 @@ import json
 import re
 import sys
 from copy import deepcopy
+from hashlib import sha256
+from time import perf_counter
 from urllib.parse import quote, quote_plus
 
 from jsonschema import ValidationError
 from jsonschema.validators import Draft202012Validator
 
+from .analysis_response import AnalysisResponseError, parse_analysis, schema_diagnostic
 from .gemini_errors import provider_failure
-from .llm_service import GeminiSettings, application_generation_config
+from .llm_service import (
+    GEMINI_API_VERSION, MIN_REQUEST_TIMEOUT_SECONDS, TICKET_BUDGET_SECONDS, GeminiSettings,
+    _GeminiTransport, application_generation_config, effective_request_timeout, response_finish_reason,
+)
 from .prompts import SYSTEM_INSTRUCTIONS, analysis_schema, build_prompt, gemini_analysis_schema
 from .retriever import Evidence
 
@@ -65,13 +71,77 @@ def _provider_details(error: Exception, api_key: str) -> list[str]:
 
 
 def _synthetic_prompt() -> str:
+    resolution = "Ask the finance controller to review the closed period."
     return build_prompt(
         {"subject": "Sample bill date", "description": "A demo bill falls in a closed period.", "module": "finance"},
         [Evidence(
-            "T-98001", "ticket", 0.7, "Ask the finance controller to review the closed period.",
-            {"module": "finance", "resolved_by_role": "functional"},
+            "T-98001", "ticket", 0.7, resolution,
+            {"module": "finance", "resolved_by_role": "functional", "solution": resolution},
         )],
     )
+
+
+async def run_single_request(settings: GeminiSettings) -> int:
+    """Send one synthetic request using the production SDK client and configuration."""
+    from google.genai import errors
+
+    deadline = perf_counter() + TICKET_BUDGET_SECONDS
+    prompt = _synthetic_prompt()
+    schema = gemini_analysis_schema()
+    transport = _GeminiTransport(settings)
+    try:
+        timeout = effective_request_timeout(settings, deadline)
+        if timeout < MIN_REQUEST_TIMEOUT_SECONDS:
+            print("api_timeout: insufficient budget to send a valid request", file=sys.stderr)
+            return 1
+        config = application_generation_config(SYSTEM_INSTRUCTIONS, schema, timeout)
+        options = config.http_options
+        action_items = schema["properties"]["evidence"]["items"]["properties"]["public_actions"]["items"]
+        print(json.dumps({
+            "model": _redact(settings.model, settings.api_key),
+            "api_version": GEMINI_API_VERSION,
+            "configured_timeout_seconds": settings.timeout_seconds,
+            "effective_timeout_seconds": options.timeout / 1000,
+            "sdk_timeout_ms": options.timeout,
+            "sdk_attempts": options.retry_options.attempts,
+            "response_mime_type": config.response_mime_type,
+            "max_output_tokens": config.max_output_tokens,
+            "schema_sha256": sha256(json.dumps(schema, sort_keys=True).encode("utf-8")).hexdigest(),
+            "public_action_items": action_items,
+        }, indent=2), flush=True)
+        try:
+            # Bypass only the application retry loop and error redaction wrapper.
+            # The SDK request itself is exactly the normal production path.
+            response = await asyncio.wait_for(transport._request_once(prompt, config), timeout=timeout)
+        except errors.APIError as error:
+            failure = provider_failure(error)
+            print(
+                f"HTTP {failure.http_status or '-'} {failure.provider_status or '-'} "
+                f"category={failure.reason}", file=sys.stderr,
+            )
+            for detail in _provider_details(error, settings.api_key):
+                print(detail, file=sys.stderr)
+            return 1
+        except asyncio.TimeoutError:
+            print("category=api_timeout: local request deadline exceeded", file=sys.stderr)
+            return 1
+        except Exception as error:
+            print(f"category=sdk_request_failed exception={type(error).__name__}", file=sys.stderr)
+            return 1
+
+        try:
+            result = parse_analysis(response.text, response_finish_reason(response))
+            Draft202012Validator(analysis_schema()).validate(result)
+        except AnalysisResponseError as error:
+            print(json.dumps(error.details), file=sys.stderr)
+            return 1
+        except ValidationError as error:
+            print(json.dumps(schema_diagnostic(error)), file=sys.stderr)
+            return 1
+        print("category=ok: HTTP accepted and analysis passed local validation")
+        return 0
+    finally:
+        await transport.aclose()
 
 
 async def run_probe(settings: GeminiSettings, *, include_legacy: bool = False) -> int:
@@ -122,7 +192,7 @@ async def run_probe(settings: GeminiSettings, *, include_legacy: bool = False) -
     failures = 0
     with genai.Client(
         api_key=settings.api_key, vertexai=False,
-        http_options=types.HttpOptions(api_version="v1beta", retry_options=types.HttpRetryOptions(attempts=1)),
+        http_options=types.HttpOptions(api_version=GEMINI_API_VERSION, retry_options=types.HttpRetryOptions(attempts=1)),
     ) as client:
         async with client.aio as async_client:
             for stage, (label, prompt, config, validation_schema) in enumerate(stages):
@@ -162,7 +232,9 @@ async def run_probe(settings: GeminiSettings, *, include_legacy: bool = False) -
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--legacy", action="store_true", help="Also probe the previous schema and settings")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--legacy", action="store_true", help="Also probe the previous schema and settings")
+    modes.add_argument("--single-request", action="store_true", help="Send only one synthetic production request")
     args = parser.parse_args()
     try:
         settings = GeminiSettings.from_environment()
@@ -173,6 +245,8 @@ def main() -> int:
         print("Export MODEL_API_KEY before running the synthetic probe.", file=sys.stderr)
         return 2
     try:
+        if args.single_request:
+            return asyncio.run(run_single_request(settings))
         return asyncio.run(run_probe(settings, include_legacy=args.legacy))
     except (ImportError, OSError, TypeError, ValueError, RuntimeError) as error:
         print(f"Gemini diagnostic setup failed ({type(error).__name__})", file=sys.stderr)

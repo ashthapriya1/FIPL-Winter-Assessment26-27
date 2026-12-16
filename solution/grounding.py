@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 
-from .prompts import resolution_passages, source_text
+from .prompts import PromptEvidence
 from .retriever import Evidence
 
 SOURCE_ID = re.compile(r"T-[0-9]{4,6}|MOD-[A-Z0-9_]+")
@@ -38,7 +38,9 @@ def reject(trace: dict, reason: str, source: Evidence | None = None) -> None:
         trace["rejections"].append(entry)
 
 
-def verify_evidence(items: list[dict], sources: list[Evidence], trace: dict) -> list[GroundedEvidence]:
+def verify_evidence(
+    items: list[dict], sources: list[Evidence], trace: dict, prepared: dict[str, PromptEvidence],
+) -> list[GroundedEvidence]:
     """Bind each selection to a real retrieved source and a real passage."""
     trace["model_selections"] = len(items)
     if not items and sources:
@@ -57,12 +59,13 @@ def verify_evidence(items: list[dict], sources: list[Evidence], trace: dict) -> 
         if item["source_type"] != source.source_type:
             reject(trace, "source_type_mismatch", source)
             continue
-        passages = resolution_passages(source)
+        visible = prepared[source.id]
+        passages = visible.passages
         ref = item.get("support_ref", "").strip().casefold()
         excerpt = " ".join(item.get("excerpt", "").split())
         actions = item.get("public_actions", [])
         valid_excerpt = bool(excerpt and 8 <= len(excerpt) <= 500 and (
-            excerpt in " ".join(source_text(source).split())
+            excerpt in " ".join(visible.context.split())
             or any(excerpt in " ".join(text.split()) for text in passages.values())
         ))
         if excerpt and not valid_excerpt:

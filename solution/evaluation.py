@@ -82,22 +82,35 @@ async def _predict_ticket(pipeline: PredictionPipeline, ticket: dict) -> dict:
     return prediction
 
 
-async def _predict_batch(pipeline: PredictionPipeline, tickets: list[dict]) -> list[dict]:
+async def _predict_batch(pipeline: PredictionPipeline, tickets: list[dict]) -> tuple[list[dict], str | None]:
     """The prediction stage receives only ticket inputs."""
     predictions = []
     count = len(tickets)
+    consecutive_invalid = 0
     for number, ticket in enumerate(tickets, start=1):
-        predictions.append(await _predict_ticket(pipeline, ticket))
+        prediction = await _predict_ticket(pipeline, ticket)
+        predictions.append(prediction)
+        status = prediction.get("debug", {}).get("status")
+        consecutive_invalid = consecutive_invalid + 1 if status == "api_invalid_request" else 0
+        if number < count:
+            if status == "api_quota_exhausted":
+                return predictions, "Gemini reported an exhausted quota"
+            if consecutive_invalid >= 2:
+                return predictions, "Gemini rejected two consecutive requests as invalid"
         if number == 1 or number % 5 == 0 or number == count:
             print(f"evaluate: processed {number}/{count} tickets", file=sys.stderr, flush=True)
-    return predictions
+    return predictions, None
+
+
+def _write_jsonl(path: Path, rows: list[dict]) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        for row in rows:
+            stream.write(json.dumps(row, ensure_ascii=True, allow_nan=False) + "\n")
 
 
 def _write_artifacts(run_dir: Path, predictions: list[dict], scores: EvaluationScores) -> None:
-    for name, rows in (("predictions.jsonl", predictions), ("tickets.jsonl", scores.tickets)):
-        with (run_dir / name).open("w", encoding="utf-8", newline="\n") as stream:
-            for row in rows:
-                stream.write(json.dumps(row, ensure_ascii=True, allow_nan=False) + "\n")
+    _write_jsonl(run_dir / "predictions.jsonl", predictions)
+    _write_jsonl(run_dir / "tickets.jsonl", scores.tickets)
     (run_dir / "diagnostics.json").write_text(
         json.dumps(scores.diagnostics, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
@@ -141,9 +154,20 @@ async def evaluate(gold_path: Path, output_path: Path) -> int:
     pipeline = _build_pipeline()
     try:
         setup_failed = pipeline.initial_failure is not None or not pipeline.model.settings.api_key
-        predictions = await _predict_batch(pipeline, tickets)
+        predictions, stop_reason = await _predict_batch(pipeline, tickets)
     finally:
         await close_pipeline(pipeline)
+
+    if stop_reason is not None:
+        _write_jsonl(run_dir / "predictions.jsonl", predictions)
+        (run_dir / "diagnostics.json").write_text(json.dumps({
+            "status": "aborted", "requested_tickets": len(tickets),
+            "processed_tickets": len(predictions), "reason": stop_reason,
+        }, indent=2) + "\n", encoding="utf-8")
+        raise EvaluationError(
+            f"{stop_reason}. Stopped after {len(predictions)}/{len(tickets)} tickets. "
+            f"Partial internal artifacts: {run_dir}. No new metrics were published."
+        )
 
     scores = score_evaluation(labels, predictions)
     _write_artifacts(run_dir, predictions, scores)

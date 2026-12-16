@@ -22,7 +22,7 @@ VALID_ANALYSIS = {
     ({"assessment_confidence": 1.5}, True),
     ({"missing_information": ["error"] * 5}, True),
     ({"evidence": [{"id": "", "source_type": "ticket", "support_ref": "solution"}]}, False),
-    ({"evidence": [{"id": "T-98001", "source_type": "ticket", "excerpt": "Long enough", "public_actions": ["invented"]}]}, True),
+    ({"evidence": [{"id": "T-98001", "source_type": "ticket", "excerpt": "Long enough", "public_actions": ["invented"]}]}, False),
 ])
 def test_value_constraints_are_enforced_locally(overrides, fails_on_wire):
     record = {**VALID_ANALYSIS, **overrides}
@@ -99,6 +99,8 @@ def test_probe_isolates_configuration_with_the_installed_sdk(monkeypatch, capsys
     assert configs[3]["responseJsonSchema"] == configs[4]["responseJsonSchema"]
     assert "systemInstruction" not in requests[3]
     assert "systemInstruction" in requests[4]
+    app_prompt = json.loads(requests[4]["contents"][0]["parts"][0]["text"])
+    assert app_prompt["sources"][0]["passages"][0]["ref"] == "solution"
     captured = capsys.readouterr()
     assert "[E application settings] OK" in captured.out
     assert "[D-old previous schema] HTTP 400 INVALID_ARGUMENT" in captured.err

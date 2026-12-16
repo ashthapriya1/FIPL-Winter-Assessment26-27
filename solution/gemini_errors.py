@@ -79,7 +79,7 @@ def provider_failure(error: Exception) -> ProviderFailure:
     message = message[:2000].casefold() if isinstance(message, str) else ""
     reason, safe_message, retryable = _classify(http_status, status, code, message)
     return ProviderFailure(
-        reason, retryable=retryable, exception_type=type(error).__name__,
+        reason, retryable=retryable and http_status != 400, exception_type=type(error).__name__,
         http_status=http_status, provider_code=code or status, provider_status=status,
         safe_message=safe_message, retry_after=retry_after,
     )

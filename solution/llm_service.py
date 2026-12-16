@@ -12,6 +12,7 @@ from .gemini_errors import ProviderFailure, provider_failure
 from .telemetry import NO_API_CALL, UNREPORTED_USAGE, Usage
 
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
+GEMINI_API_VERSION = "v1beta"
 DEFAULT_TIMEOUT_SECONDS = 12.0
 MIN_REQUEST_TIMEOUT_SECONDS = 10.0
 TICKET_BUDGET_SECONDS = 14.5
@@ -111,7 +112,7 @@ def application_generation_config(instructions: str, schema: dict, timeout: floa
     """Construct the SDK configuration used by the predictor and synthetic probe."""
     from google.genai import types
 
-    if timeout < MIN_REQUEST_TIMEOUT_SECONDS:
+    if not isfinite(timeout) or timeout < MIN_REQUEST_TIMEOUT_SECONDS:
         raise ValueError("Gemini requests require a deadline of at least 10 seconds")
     return types.GenerateContentConfig(
         system_instruction=instructions,
@@ -123,6 +124,10 @@ def application_generation_config(instructions: str, schema: dict, timeout: floa
             retry_options=types.HttpRetryOptions(attempts=1),
         ),
     )
+
+
+def effective_request_timeout(settings: GeminiSettings, deadline: float) -> float:
+    return min(settings.timeout_seconds, deadline - perf_counter())
 
 
 class _GeminiTransport:
@@ -138,18 +143,20 @@ class _GeminiTransport:
             api_key=settings.api_key,
             vertexai=False,
             http_options=types.HttpOptions(
-                api_version="v1beta", retry_options=types.HttpRetryOptions(attempts=1),
+                api_version=GEMINI_API_VERSION, retry_options=types.HttpRetryOptions(attempts=1),
             ),
         )
         self._async_client = self._client.aio
 
+    async def _request_once(self, prompt: str, config):
+        return await self._async_client.models.generate_content(
+            model=self._settings.model, contents=prompt, config=config,
+        )
+
     async def generate(self, prompt: str, instructions: str, schema: dict, timeout: float):
         try:
-            return await self._async_client.models.generate_content(
-                model=self._settings.model,
-                contents=prompt,
-                config=application_generation_config(instructions, schema, timeout),
-            )
+            config = application_generation_config(instructions, schema, timeout)
+            return await self._request_once(prompt, config)
         except self._errors.APIError as error:
             raise provider_failure(error) from None
         except (asyncio.TimeoutError, self._httpx.TimeoutException) as error:
@@ -192,7 +199,8 @@ class GeminiService:
     ) -> ModelReply:
         if not self.settings.api_key:
             raise ModelFailure("missing_api_key", NO_API_CALL)
-        if self._transport is None:
+        # Skip SDK setup when there is already too little ticket budget to send a request.
+        if self._transport is None and deadline - perf_counter() >= MIN_REQUEST_TIMEOUT_SECONDS:
             try:
                 self._transport = _GeminiTransport(self.settings)
             except (ImportError, OSError, TypeError, ValueError, RuntimeError) as error:
@@ -204,7 +212,7 @@ class GeminiService:
                 raise ModelFailure(failure.reason, NO_API_CALL) from None
 
         for attempt in (1, 2):
-            timeout = min(self.settings.timeout_seconds, deadline - perf_counter())
+            timeout = effective_request_timeout(self.settings, deadline)
             if timeout < MIN_REQUEST_TIMEOUT_SECONDS:
                 usage = NO_API_CALL if attempt == 1 else UNREPORTED_USAGE
                 failure = ProviderFailure(

@@ -12,14 +12,17 @@ from .grounding import GroundedEvidence, grounding_trace, reject, verify_evidenc
 from .llm_service import TICKET_BUDGET_SECONDS, GeminiService, ModelFailure
 from .prompts import (
     SYSTEM_INSTRUCTIONS,
+    PromptEvidence,
     analysis_schema,
     build_prompt,
     gemini_analysis_schema,
+    prepare_evidence,
     supported_actions,
     ticket_text,
 )
 from .public_content import (
-    DIRECT_SUMMARY, MISSING_INFORMATION, PUBLIC_ACTIONS, TECHNICAL_SUMMARY, clarification_template,
+    ACTION_CONTEXT_CUES, DIRECT_SUMMARY, MISSING_INFORMATION, PUBLIC_ACTIONS, TECHNICAL_SUMMARY,
+    clarification_template,
 )
 from .retriever import Evidence, HybridRetriever
 from .schemas import validate_prediction
@@ -90,7 +93,11 @@ def _public_plan(verified: list[GroundedEvidence], trace: dict) -> tuple[list[st
             # Recover a missing action label only when a verified passage has
             # exactly one specific, reviewed action cue.
             passage = " ".join(item.passage.casefold().split())
-            matches = [action for action, cue in SPECIFIC_ACTION_CUES.items() if cue in passage]
+            matches = [
+                action for action in supported
+                if action in ACTION_CONTEXT_CUES
+                or (action in SPECIFIC_ACTION_CUES and SPECIFIC_ACTION_CUES[action] in passage)
+            ]
             if len(matches) == 1:
                 actions = matches
         if not actions:
@@ -114,23 +121,30 @@ def _citations(used: list[Evidence]) -> list[dict]:
     ]
 
 
-def _apply_analysis(ticket_id: str, analysis: dict, sources: list[Evidence], trace: dict) -> dict:
+def _apply_analysis(
+    ticket_id: str, analysis: dict, sources: list[Evidence], trace: dict, prepared: dict[str, PromptEvidence],
+) -> dict:
     result = _manual_prediction(ticket_id)
-    verified = verify_evidence(analysis["evidence"], sources, trace)
+    verified = verify_evidence(analysis["evidence"], sources, trace, prepared)
     developer_evidence = [item for item in verified if _developer_source(item.source)]
     kind = analysis["request_kind"]
     support = kind == "support"
-    clear = analysis["is_clear"]
+    blockers = analysis["missing_information"]
+    clear = analysis["is_clear"] and not blockers
     needs_developer = analysis["requires_technical_team"] or bool(developer_evidence)
     assessment = analysis["assessment_confidence"]
 
     optional = list(dict.fromkeys(analysis.get("optional_information", [])))
-    only_optional = (
-        not clear and support and bool(optional) and not analysis["missing_information"]
-        and any(item.from_resolution for item in verified)
-    )
+    public_plan = None
+    only_optional = False
+    if not clear and support and optional and not blockers:
+        if needs_developer:
+            only_optional = any(_technical_fix(item) is not None for item in developer_evidence)
+        else:
+            public_plan = _public_plan(verified, trace)
+            only_optional = bool(public_plan[0])
     clear = clear or only_optional
-    missing = [] if clear else list(dict.fromkeys(analysis["missing_information"] or ["workflow", "symptom"]))
+    missing = [] if clear else list(dict.fromkeys(blockers or ["workflow", "symptom"]))
     details = [MISSING_INFORMATION[key] for key in missing]
     result["debug"] = {"grounding": trace}
     if only_optional:
@@ -162,7 +176,7 @@ def _apply_analysis(ticket_id: str, analysis: dict, sources: list[Evidence], tra
         if result["technical_solution"] is None:
             reject(trace, "no_technical_resolution" if clear else "blocking_information")
     elif support and clear:
-        steps, used = _public_plan(verified, trace)
+        steps, used = public_plan if public_plan is not None else _public_plan(verified, trace)
         if steps:
             result["visibility"] = "direct"
             result["solution"] = {
@@ -267,10 +281,11 @@ class PredictionPipeline:
             return self._finish(fallback, started, NO_API_CALL, "retrieval_failure")
         trace = grounding_trace(sources)
         fallback["debug"] = {"grounding": trace}
+        prepared = prepare_evidence(ticket, sources)
 
         try:
             reply = await self.model.analyze(
-                build_prompt(ticket, sources), SYSTEM_INSTRUCTIONS, gemini_analysis_schema(),
+                build_prompt(ticket, sources, prepared=prepared), SYSTEM_INSTRUCTIONS, gemini_analysis_schema(),
                 deadline=started + TICKET_BUDGET_SECONDS,
             )
         except ModelFailure as error:
@@ -284,7 +299,7 @@ class PredictionPipeline:
         except ValidationError as error:
             diagnostic = schema_diagnostic(error)
         else:
-            result = _apply_analysis(ticket_id, analysis, sources, trace)
+            result = _apply_analysis(ticket_id, analysis, sources, trace, prepared)
             return self._finish(result, started, reply.usage)
 
         diagnostic["finish_reason"] = reply.finish_reason
