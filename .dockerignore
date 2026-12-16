@@ -1,0 +1,31 @@
+# Include only the application, runtime data and offline test fixtures.
+**
+!requirements.txt
+!solution/
+!solution/**
+!data/
+!data/**
+!examples/
+!examples/**
+!tests/
+!tests/**
+!submission_templates/
+!submission_templates/metrics.example.json
+
+# Exclude secrets and generated files even inside those directories.
+**/.git
+**/.venv
+**/.env*
+**/*.env
+**/*.env.*
+**/*.pem
+**/*.key
+**/__pycache__
+**/.pytest_cache
+**/*.py[cod]
+**/index
+**/indexes
+**/predictions
+**/*.jsonl
+**/*.npz
+**/*.tmp

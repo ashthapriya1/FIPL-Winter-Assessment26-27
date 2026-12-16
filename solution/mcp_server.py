@@ -6,6 +6,7 @@ import logging
 import sys
 from collections.abc import Callable
 from contextlib import redirect_stdout
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from anyio import CancelScope, to_thread
@@ -17,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic.json_schema import SkipJsonSchema
 
 from .access_control import build_ticket_view
-from .mcp_http import LOOPBACK_HOST, http_application, transport_security
+from .mcp_http import CONTAINER_BIND, LOOPBACK_HOST, http_application, transport_security
 from .mcp_search import public_search
 from .pipeline import PredictionPipeline
 from .prediction_io import _build_pipeline, close_pipeline
@@ -192,9 +193,17 @@ def main() -> None:
     parser.add_argument("--transport", choices=("stdio", "streamable-http"), default="stdio")
     parser.add_argument("--host", choices=(LOOPBACK_HOST,), default=LOOPBACK_HOST)
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--container-http", action="store_true",
+        help="Enable a Docker bridge listener for an explicitly loopback-published port",
+    )
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
+    if args.container_http and (
+        args.transport != "streamable-http" or not Path("/.dockerenv").is_file()
+    ):
+        parser.error("--container-http requires Streamable HTTP inside Docker")
 
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
     # SDK protocol parse errors can contain raw user input in their log message.
@@ -208,7 +217,8 @@ def main() -> None:
 
         with redirect_stdout(sys.stderr):
             uvicorn.run(
-                http_application(server), host=LOOPBACK_HOST, port=args.port,
+                http_application(server, container_http=args.container_http),
+                host=CONTAINER_BIND if args.container_http else LOOPBACK_HOST, port=args.port,
                 proxy_headers=False, access_log=False, ws="none",
             )
 

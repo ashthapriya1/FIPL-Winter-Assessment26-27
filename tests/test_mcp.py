@@ -13,7 +13,7 @@ from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
 from solution.llm_service import GeminiService, GeminiSettings
-from solution.mcp_http import http_application
+from solution.mcp_http import _LocalRequests, http_application, transport_security
 from solution.mcp_server import create_server
 from solution.pipeline import PredictionPipeline
 from solution.retriever import Evidence
@@ -138,9 +138,9 @@ def test_argument_errors_are_sanitized(name, arguments):
 
 
 @asynccontextmanager
-async def _listen(server, listener):
+async def _listen(server, listener, *, container_http=False):
     runner = uvicorn.Server(uvicorn.Config(
-        http_application(server), log_level="warning", access_log=False,
+        http_application(server, container_http=container_http), log_level="warning", access_log=False,
         proxy_headers=False, ws="none", loop="asyncio",
     ))
     task = asyncio.create_task(runner.serve(sockets=[listener]))
@@ -156,7 +156,8 @@ async def _listen(server, listener):
         await asyncio.wait_for(task, timeout=10)
 
 
-def test_streamable_http_round_trip_security_and_shared_services():
+@pytest.mark.parametrize("container_http", [False, True])
+def test_streamable_http_round_trip_security_and_shared_services(container_http):
     async def run():
         retriever = TestRetriever()
         opened = []
@@ -187,7 +188,10 @@ def test_streamable_http_round_trip_security_and_shared_services():
             assert server.settings.host == "127.0.0.1"
             origin = f"http://127.0.0.1:{port}"
             url = f"{origin}/mcp"
-            async with _listen(server, listener), httpx.AsyncClient(trust_env=False) as client:
+            async with (
+                _listen(server, listener, container_http=container_http),
+                httpx.AsyncClient(trust_env=False) as client,
+            ):
                 for headers, status in [
                     ({"Host": f"untrusted.test:{port}"}, 421),
                     ({"Host": f"localhost:{port}"}, 421),
@@ -257,6 +261,32 @@ def test_streamable_http_round_trip_security_and_shared_services():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("peer, container_http, headers, expected", [
+    ("172.18.0.1", True, {}, 204),
+    ("192.168.65.1", True, {}, 204),
+    ("172.18.0.1", False, {"X-Forwarded-For": "127.0.0.1"}, 403),
+    ("203.0.113.8", True, {"X-Forwarded-For": "127.0.0.1"}, 403),
+    ("::1", True, {}, 403),
+    ("172.18.0.1", True, {"Host": "unknown.test:8000"}, 421),
+    ("172.18.0.1", True, {"Origin": "http://unknown.test"}, 403),
+    ("172.18.0.1", True, {"Origin": "http://127.0.0.1:8000"}, 204),
+])
+def test_container_http_preserves_peer_host_and_origin_checks(peer, container_http, headers, expected):
+    from starlette.responses import Response
+
+    async def run():
+        app = _LocalRequests(
+            Response(status_code=204), transport_security("127.0.0.1", 8000),
+            container_http=container_http,
+        )
+        local_transport = httpx.ASGITransport(app=app, client=(peer, 50000))
+        async with httpx.AsyncClient(transport=local_transport) as client:
+            result = await client.post("http://127.0.0.1:8000/mcp", headers=headers)
+            assert result.status_code == expected
+
+    asyncio.run(run())
+
+
 def test_stdio_mcp_client_discovers_and_invokes_offline_server():
     async def run():
         params = StdioServerParameters(command=sys.executable, args=[
@@ -302,6 +332,15 @@ def test_cli_rejects_unsafe_bindings(arguments):
     assert result.returncode == 2
     assert result.stdout == ""
     assert "error:" in result.stderr
+
+
+def test_container_flag_requires_http():
+    result = subprocess.run(
+        [sys.executable, "-m", "solution.mcp_server", "--container-http"],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 2
+    assert "requires Streamable HTTP inside Docker" in result.stderr
 
 
 def test_server_factory_enforces_the_same_bind_address():
