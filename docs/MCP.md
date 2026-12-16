@@ -23,9 +23,9 @@ Example stdio client configuration. Use absolute paths for your checkout and vir
 {
   "mcpServers": {
     "fipl": {
-      "command": "D:/AI-Projects/FIPL-Winter-Assessment26-27/.venv/Scripts/python.exe",
+      "command": "<absolute-path-to-virtual-environment-python>",
       "args": ["-m", "solution.mcp_server"],
-      "cwd": "D:/AI-Projects/FIPL-Winter-Assessment26-27"
+      "cwd": "<absolute-path-to-repository-root>"
     }
   }
 }

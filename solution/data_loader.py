@@ -44,7 +44,7 @@ def _load_json_list(path: Path) -> list:
 
 def _invalid_ticket(location: str, error: ValidationError) -> DataLoadError:
     return DataLoadError(
-        f"{location}: invalid ticket input at {error.json_path} ({error.message})"
+        f"{location}: invalid ticket input at {error.json_path} ({error.validator})"
     )
 
 
