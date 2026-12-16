@@ -58,15 +58,15 @@ def test_invalid_cli_arguments(argv):
     assert error.value.code == 2
 
 
-def test_module_entry_point_does_not_write_predictions(tmp_path):
+def test_predict_reports_missing_input_and_leaves_no_output(tmp_path):
     output = tmp_path / "predictions.jsonl"
     result = subprocess.run(
-        [sys.executable, "-m", "solution", "predict", "--input", "tickets.jsonl",
+        [sys.executable, "-m", "solution", "predict", "--input", str(tmp_path / "missing.jsonl"),
          "--output", str(output)],
         capture_output=True,
         text=True,
         check=False,
     )
     assert result.returncode == 1
-    assert "not implemented in Milestone 2" in result.stderr
+    assert "could not read file" in result.stderr
     assert not output.exists()

@@ -1,7 +1,7 @@
 """Read local knowledge files and evaluation inputs."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from jsonschema import ValidationError
@@ -74,8 +74,23 @@ def load_module_notes(directory: str | Path = MODULE_NOTES_DIR) -> dict[str, str
     return {f"MOD-{path.stem.upper()}": _read_text(path) for path in paths}
 
 
-def iter_ticket_inputs(path: str | Path) -> Iterator[dict]:
-    """Yield validated tickets from a UTF-8 file with one JSON object per line."""
+def _parse_ticket_line(raw_line: bytes, location: str) -> dict:
+    try:
+        line = raw_line.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise DataLoadError(f"{location}: expected UTF-8 text ({error})") from error
+    ticket = _parse_json(line, location)
+    try:
+        validate_ticket_input(ticket)
+    except ValidationError as error:
+        raise _invalid_ticket(location, error) from error
+    return ticket
+
+
+def iter_ticket_inputs(
+    path: str | Path, *, on_error: Callable[[DataLoadError], None] | None = None
+) -> Iterator[dict]:
+    """Yield valid tickets. With an error callback, report bad lines and continue."""
     path = Path(path)
     try:
         # Decode each line so encoding errors can also report an exact line number.
@@ -83,17 +98,13 @@ def iter_ticket_inputs(path: str | Path) -> Iterator[dict]:
             for number, raw_line in enumerate(source, start=1):
                 location = f"{path}, line {number}"
                 try:
-                    line = raw_line.decode("utf-8")
-                except UnicodeDecodeError as error:
-                    raise DataLoadError(
-                        f"{location}: expected UTF-8 text ({error})"
-                    ) from error
-                ticket = _parse_json(line, location)
-                try:
-                    validate_ticket_input(ticket)
-                except ValidationError as error:
-                    raise _invalid_ticket(location, error) from error
-                yield ticket
+                    ticket = _parse_ticket_line(raw_line, location)
+                except DataLoadError as error:
+                    if on_error is None:
+                        raise
+                    on_error(error)
+                else:
+                    yield ticket
     except OSError as error:
         raise DataLoadError(f"{path}: could not read file ({error})") from error
 

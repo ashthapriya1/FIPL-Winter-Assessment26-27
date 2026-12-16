@@ -28,6 +28,12 @@ def validate_prediction(record: object) -> None:
     _validator("prediction").validate(record)
 
 
+def prediction_modules() -> tuple[str, ...]:
+    """Read the allowed module names from the assignment's prediction schema."""
+    classification = _validator("prediction").schema["properties"]["classification"]
+    return tuple(classification["properties"]["module"]["enum"])
+
+
 def validate_metrics(record: object) -> None:
     """Raise jsonschema.ValidationError if submission metrics are invalid."""
     _validator("metrics").validate(record)

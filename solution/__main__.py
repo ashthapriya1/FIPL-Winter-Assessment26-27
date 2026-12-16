@@ -1,6 +1,7 @@
 """Command-line entry point for `python -m solution`."""
 
 import argparse
+import asyncio
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -60,7 +61,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    print(f"{args.command}: not implemented in Milestone 2.", file=sys.stderr)
+    if args.command == "predict":
+        from .data_loader import DataLoadError
+        from .prediction_io import predict_jsonl
+
+        try:
+            return asyncio.run(predict_jsonl(args.input, args.output))
+        except (DataLoadError, OSError) as error:
+            print(f"predict: {error}", file=sys.stderr)
+            return 1
+
+    print(f"{args.command}: not implemented in Milestone 3.", file=sys.stderr)
     return 1
 
 

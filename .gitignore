@@ -10,3 +10,4 @@ indexes/
 predictions/
 predictions*.jsonl
 *.predictions.jsonl
+my_tickets.jsonl

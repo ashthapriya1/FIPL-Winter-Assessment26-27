@@ -127,7 +127,7 @@ class HybridRetriever:
 
     def _use_keywords_only(self, error: Exception) -> None:
         self.mode = "keyword-only"
-        self.degraded_reason = f"{type(error).__name__}: {error}"
+        self.degraded_reason = type(error).__name__
         self._model = None
         self._vectors = None
         LOGGER.warning("Degraded retrieval mode: keyword-only (%s)", self.degraded_reason)

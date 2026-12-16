@@ -172,7 +172,7 @@ def test_keyword_fallback_is_reported_and_recovers_when_model_returns(tmp_path, 
     cache = tmp_path / "retrieval.npz"
     index = HybridRetriever(index_path=cache)
     assert index.mode == "keyword-only"
-    assert "model unavailable" in index.degraded_reason
+    assert index.degraded_reason == "OSError"
     assert "Degraded retrieval mode: keyword-only" in caplog.text
     assert index.search("FIN-AP-217", top_k=1)[0].id == "T-10001"
     assert index.search("unmatchabletermzz") == []
@@ -191,7 +191,8 @@ def test_query_embedding_failure_keeps_working_cache(index, model, monkeypatch, 
     cache_before = index.index_path.read_bytes()
     assert index.search("FIN-AP-217", top_k=1)[0].id == "T-10001"
     assert index.mode == "keyword-only"
-    assert "embedding failed" in caplog.text
+    assert "keyword-only (RuntimeError)" in caplog.text
+    assert "embedding failed" not in caplog.text
     assert index.index_path.read_bytes() == cache_before
 
 
