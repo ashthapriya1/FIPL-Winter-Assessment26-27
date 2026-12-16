@@ -563,6 +563,43 @@ def test_predict_cli_writes_a_line_per_valid_ticket_in_order(ticket, tmp_path, m
     assert "line 2" in capsys.readouterr().err
 
 
+def test_predict_cli_recovers_from_unexpected_failure_and_keeps_input_private(
+    ticket, tmp_path, monkeypatch, capsys, caplog,
+):
+    confidential = "CONFIDENTIAL_TEST_VALUE"
+    source = tmp_path / "input.jsonl"
+    destination = tmp_path / "predictions.jsonl"
+    rows = [
+        ticket,
+        {**ticket, "priority": confidential},
+        {**ticket, "ticket_id": "T-92002"},
+    ]
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    assistant = build_prediction_pipeline(MockTransport(response(analysis())))
+    predict = assistant.predict
+
+    async def predict_with_failure(record):
+        if record["ticket_id"] == ticket["ticket_id"]:
+            raise RuntimeError(confidential)
+        return await predict(record)
+
+    monkeypatch.setattr(assistant, "predict", predict_with_failure)
+    monkeypatch.setattr(prediction_io, "_build_pipeline", lambda: assistant)
+
+    assert cli.main(["predict", "--input", str(source), "--output", str(destination)]) == 1
+    results = [json.loads(line) for line in destination.read_text(encoding="utf-8").splitlines()]
+    assert [item["ticket_id"] for item in results] == [ticket["ticket_id"], "T-92002"]
+    assert [item["visibility"] for item in results] == ["manual", "direct"]
+    assert results[0]["debug"]["status"] == "prediction_pipeline_failure"
+    assert results[0]["telemetry"]["cost_usd"] == -1
+    for item in results:
+        validate_prediction(item)
+    stderr = capsys.readouterr().err
+    assert "$.priority (enum)" in stderr
+    assert "RuntimeError" in caplog.text
+    assert confidential not in stderr + caplog.text
+
+
 def test_prompt_sources_never_read_practice_labels(ticket, tmp_path, monkeypatch):
     class FakeEmbedding:
         def encode(self, texts, **kwargs):

@@ -6,6 +6,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 
 from .data_loader import DataLoadError, iter_ticket_inputs
 from .llm_service import GeminiService, GeminiSettings
@@ -69,7 +70,14 @@ async def predict_jsonl(input_path: Path, output_path: Path) -> int:
             for ticket in iter_ticket_inputs(input_path, on_error=report_invalid):
                 if pipeline is None:
                     pipeline = _build_pipeline()
-                prediction = await pipeline.predict(ticket)
+                started = perf_counter()
+                try:
+                    prediction = await pipeline.predict(ticket)
+                except Exception as error:
+                    LOGGER.warning("Prediction failed unexpectedly (%s)", type(error).__name__)
+                    prediction = pipeline.failure_prediction(
+                        ticket["ticket_id"], started, "prediction_pipeline_failure",
+                    )
                 output.write(json.dumps(prediction, ensure_ascii=True, allow_nan=False) + "\n")
                 written += 1
                 manual += prediction["visibility"] == "manual"
