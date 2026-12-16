@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from solution.__main__ import main, parse_args
+from solution.__main__ import parse_args
 
 
 @pytest.mark.parametrize(
@@ -35,13 +35,9 @@ from solution.__main__ import main, parse_args
         ),
     ],
 )
-def test_documented_commands_parse_and_report_stub_status(argv, expected, capsys):
+def test_documented_commands_parse(argv, expected):
     command = argv[0]
     assert vars(parse_args(argv)) == {"command": command, **expected}
-    assert main(argv) == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == f"{command}: not implemented in Milestone 1.\n"
 
 
 @pytest.mark.parametrize(
@@ -72,5 +68,5 @@ def test_module_entry_point_does_not_write_predictions(tmp_path):
         check=False,
     )
     assert result.returncode == 1
-    assert "not implemented in Milestone 1" in result.stderr
+    assert "not implemented in Milestone 2" in result.stderr
     assert not output.exists()

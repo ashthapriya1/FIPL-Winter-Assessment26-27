@@ -5,6 +5,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from .config import RETRIEVAL_INDEX_PATH
+
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse the command and options documented in docs/BUILD.md."""
@@ -41,9 +43,24 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Report the implementation status without producing output artifacts."""
+    """Run the requested command."""
     args = parse_args(argv)
-    print(f"{args.command}: not implemented in Milestone 1.", file=sys.stderr)
+    if args.command == "index":
+        from .data_loader import DataLoadError
+        from .retriever import HybridRetriever
+
+        try:
+            index = HybridRetriever(args.tickets, index_path=RETRIEVAL_INDEX_PATH)
+        except (DataLoadError, OSError) as error:
+            print(f"index: {error}", file=sys.stderr)
+            return 1
+        print(
+            f"Index {index.index_status} with {index.source_count} sources "
+            f"({index.mode}): {index.index_path}"
+        )
+        return 0
+
+    print(f"{args.command}: not implemented in Milestone 2.", file=sys.stderr)
     return 1
 
 
