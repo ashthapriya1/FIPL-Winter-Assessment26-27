@@ -7,6 +7,143 @@
 >
 > Short bullet points in simple English are perfectly acceptable. We are interested in your understanding and engineering decisions, not polished writing.
 
+## Running this implementation
+
+The FIPL AI Support Ticket Assistant classifies tickets, identifies missing information, routes technical issues, and uses historical tickets and module notes to produce grounded guidance. It supports `finance`, `inventory`, `sales`, `procurement`, `hr_payroll`, and `other`. The same prediction pipeline runs through the CLI and MCP. MCP tools always return the client view.
+
+```text
+Historical tickets + module notes -> BM25 + local embeddings -> ranked evidence
+New ticket + ranked evidence -> Gemini structured analysis -> evidence and schema checks
+                                                           -> internal prediction JSONL
+Internal prediction -> role and assignment checks -> CLI viewer output
+Internal prediction -> client-safe projection     -> MCP analysis output
+Practice inputs + their predictions + separate gold labels -> evaluation metrics
+```
+
+| Path | Contents |
+| --- | --- |
+| [solution/](solution/) | CLI, retrieval, Gemini integration, grounding, access control, evaluation, and MCP |
+| [data/](data/) | Original schemas, historical retrieval data, and separate practice evaluation data |
+| [tests/](tests/) | Offline regression tests, including mocked Gemini and real local MCP clients |
+| [docs/](docs/) | Setup, architecture details, and verification guides |
+| [validation/](validation/) | Assignment's submission validator and metric definitions |
+| [submission/](submission/) | Official metrics and the location for the independently authored report |
+
+### Install
+
+Use Python 3.10, Git, and a terminal at the repository root. Install dependencies with network access to the package index. The first hybrid index build can also fetch the embedding model. Docker Desktop with Linux containers, or Docker Engine and Compose on Linux, is optional.
+
+Windows Git Bash:
+
+```bash
+py -3.10 -m venv .venv
+source .venv/Scripts/activate
+python -m pip install -r requirements.txt
+python -m pip check
+```
+
+If the Windows launcher is unavailable, use `python -m venv .venv` after confirming that `python --version` reports Python 3.10.
+
+Linux:
+
+```bash
+python3.10 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip check
+```
+
+### Configure Gemini
+
+For live use, copy [`.env.example`](.env.example) to a private `.env` and fill in the values you need. Load a trusted, shell-compatible file with `set -a; source ./.env; set +a`, or export the values through your shell or secret manager. The Python CLI reads the process environment. Protect the private file and keep it out of version control.
+
+| Variable | Purpose |
+| --- | --- |
+| `MODEL_API_KEY` | Gemini API key for live prediction and evaluation |
+| `MODEL_NAME` | Defaults to `gemini-3.1-flash-lite`. Another Gemini model must support the structured output used by the app |
+| `MODEL_REQUEST_TIMEOUT_SECONDS` | Defaults to 12 seconds. Accepted range is 10 to 14.5 seconds |
+| `MODEL_INPUT_USD_PER_MILLION`, `MODEL_OUTPUT_USD_PER_MILLION` | Current rates for your model and billing tier. Required for a publishable evaluation |
+| `CANDIDATE_NAME` | Name written to metrics during evaluation |
+
+### Index and run offline checks
+
+```bash
+python -m solution --help
+HF_HUB_OFFLINE=1 python -m solution index --tickets data/tickets/past_tickets.json
+```
+
+The index is stored in the ignored `index/` folder. A matching index can be reused. The hybrid index uses `sentence-transformers/all-MiniLM-L6-v2`. Set `HF_HUB_OFFLINE=1` on the index command to restrict model loading to the local cache. If the model is unavailable, the retriever reports keyword-only mode.
+
+Here is one safe synthetic input line. Save JSONL as UTF-8, with one object per line.
+
+```json
+{"ticket_id":"T-91001","created_at":"2026-12-01T10:00:00Z","client_id":"C-SYNTHETIC","subject":"Supplier bill won't post","description":"The bill date is in a closed posting period.","module":"finance"}
+```
+
+The smoke generator provides four synthetic inputs. The empty key override makes this prediction run exercise manual fallback without Gemini.
+
+```bash
+python -m solution.retrieval_smoke --keyword-only
+python -m solution.prediction_smoke > my_tickets.jsonl
+MODEL_API_KEY= python -m solution predict --input my_tickets.jsonl --output predictions.jsonl
+python -m solution view --predictions predictions.jsonl --ticket-id T-91001 --role client
+python -m solution.mcp_smoke
+python -m pytest -q
+```
+
+### Run the assignment commands
+
+The live commands below expect your real configuration to be exported. The evaluation command writes to the official path. Use the offline checks above to verify an existing submission without replacing that file.
+
+```bash
+python -m solution index --tickets data/tickets/past_tickets.json
+python -m solution predict --input my_tickets.jsonl --output predictions.jsonl
+python -m solution evaluate --gold data/tickets/practice_tickets.json --out submission/metrics.json
+```
+
+To try the assignment's exact viewer examples offline, put the supplied technical prediction into an ignored JSONL file. This example replaces `predictions.jsonl`. Use an unused working directory or retain any results you need first.
+
+```bash
+python -c 'import json; from pathlib import Path; print(json.dumps(json.loads(Path("examples/prediction.example.json").read_text(encoding="utf-8"))))' > predictions.jsonl
+python -m solution view --predictions predictions.jsonl --ticket-id T-90001 --role client
+python -m solution view --predictions predictions.jsonl --ticket-id T-90001 --role support
+python -m solution view --predictions predictions.jsonl --ticket-id T-90001 --role functional
+python -m solution view --predictions predictions.jsonl --ticket-id T-90001 --role developer --user dev_18 --assigned-to dev_17
+python -m solution view --predictions predictions.jsonl --ticket-id T-90001 --role developer --user dev_17 --assigned-to dev_17
+```
+
+The exact developer assignment match grants access to the technical fix. These flags simulate trusted identities. In a deployment, authenticate the caller and look up roles and assignments on the server. Raw prediction JSONL and evaluation logs are internal and can contain restricted content.
+
+### MCP and Docker
+
+Configure an MCP client to launch the first command from the repository root, or start the second and point the client to `http://127.0.0.1:8000/mcp`. Knowledge search works without a Gemini key. Ticket analysis without a key returns the safe manual view. [MCP client configuration and security](docs/MCP.md)
+
+```bash
+python -m solution.mcp_server
+python -m solution.mcp_server --transport streamable-http
+```
+
+To build and smoke-test the CPU-only Docker image, run from the repository root. Git Bash users should keep the MSYS2 setting when passing container paths.
+
+```bash
+mkdir -p docker-io/input docker-io/output
+export COMPOSE_DISABLE_ENV_FILE=1
+export MSYS2_ARG_CONV_EXCL='*'
+docker compose build cli
+docker compose run --rm -T cli python -m solution.mcp_smoke
+```
+
+Docker publishes the optional MCP service only on host loopback. See [Docker setup and verification](docs/DOCKER.md) for the HTTP profile, volume mappings, and CLI commands.
+
+### Troubleshooting and technical guides
+
+- A cold index or first search can take longer while the embedding model loads. Keyword-only mode omits semantic ranking. See [retrieval](docs/RETRIEVAL.md).
+- API failures can produce a manual result. Check stderr for sanitized diagnostics and keep raw artifacts private. See [prediction](docs/PREDICTION.md) and [reliability](docs/RELIABILITY.md).
+- Pricing and reported token usage must be available for publishable cost metrics. See [evaluation](docs/EVALUATION.md).
+- The access-control boundary governs the CLI and MCP views. Keep internal prediction files restricted. See [access control](docs/ACCESS_CONTROL.md) and the [integration audit](docs/INTEGRATION_AUDIT.md).
+
+Once the independently written report is ready, run `python validation/validate_submission.py --submission submission/`. See the original submission instructions below.
+
 ## 1. The problem
 
 Our clients use our ERP software to manage their business operations. When they encounter an issue, they raise a support ticket through our support portal.

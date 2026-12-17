@@ -1,0 +1,52 @@
+x-app: &app
+  image: fipl-support:local
+  build: .
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs:
+    - /tmp:mode=1777
+  environment:
+    MODEL_API_KEY:
+    MODEL_NAME:
+    MODEL_REQUEST_TIMEOUT_SECONDS:
+    MODEL_INPUT_USD_PER_MILLION:
+    MODEL_OUTPUT_USD_PER_MILLION:
+    CANDIDATE_NAME:
+    HF_HUB_OFFLINE:
+  volumes:
+    - &index-volume retrieval:/app/index
+    - &model-volume models:/home/fipl/.cache/huggingface
+
+services:
+  cli:
+    <<: *app
+    volumes:
+      - *index-volume
+      - *model-volume
+      - type: bind
+        source: ./docker-io/input
+        target: /io/input
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./docker-io/output
+        target: /io/output
+        bind:
+          create_host_path: false
+  mcp:
+    <<: *app
+    profiles: [mcp]
+    command: ["python", "-m", "solution.mcp_server", "--transport", "streamable-http", "--container-http"]
+    ports:
+      - "127.0.0.1:8000:8000"
+    networks: [mcp]
+
+networks:
+  mcp:
+    driver: bridge
+
+volumes:
+  retrieval:
+  models:

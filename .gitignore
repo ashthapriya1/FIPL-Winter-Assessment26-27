@@ -1,5 +1,17 @@
 .env
+.env.*
+.envrc
+*.env
+*.env.*
+!.env.example
 __pycache__/
 *.pyc
+.pytest_cache/
 .venv/
 index/
+indexes/
+predictions/
+predictions*.jsonl
+*.predictions.jsonl
+my_tickets.jsonl
+/docker-io/
